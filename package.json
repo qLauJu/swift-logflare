@@ -1,0 +1,139 @@
+{
+  "name": "unified-agents",
+  "displayName": "Agentᴺ: Unified Agents Manager",
+  "description": "One sidebar for agy and Claude Code: launch and resume chats, one history across devices, and local model controls (load, lock, unload, GPU cap).",
+  "version": "2.5.0",
+  "publisher": "agentn",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "activationEvents": [
+    "onView:antigravityMasterView",
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-master-bar",
+          "title": "Agentᴺ",
+          "icon": "icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-master-bar": [
+        {
+          "type": "webview",
+          "id": "antigravityMasterView",
+          "name": "Agents"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Agentᴺ",
+      "properties": {
+        "antigravity.apiUrl": {
+          "type": "string",
+          "default": "https://api.agentn.co",
+          "description": "Base URL of your Agentᴺ API server"
+        },
+        "antigravity.deviceTag": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "Mac",
+            "iPad",
+            "Linux"
+          ],
+          "default": "auto",
+          "description": "Device tag attached to chats (Mac, iPad, Linux, or auto-detect)"
+        },
+        "antigravity.sshHost": {
+          "type": "string",
+          "default": "",
+          "description": "SSH host or alias of the server that runs your chats (default: an `agentn-vps` alias in ~/.ssh/config)."
+        },
+        "antigravity.executionTarget": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "local",
+            "ssh"
+          ],
+          "default": "auto",
+          "description": "Where terminal chats run: auto (local when agy is installed here, otherwise SSH), local, or ssh."
+        },
+        "antigravity.autoUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases for new versions"
+        },
+        "antigravity.llamaApiUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional remote HTTPS OpenAI-compatible Llama API endpoint (e.g. https://llama.agentn.co/v1/chat/completions). Leave blank for local 127.0.0.1:8080."
+        },
+        "antigravity.llamaApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Bearer API key for authenticating to the remote Llama API endpoint."
+        },
+        "antigravity.vpsFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra server folders offered as chat workspaces"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "antigravity.refreshChats",
+        "title": "Antigravity: Refresh Chats"
+      },
+      {
+        "command": "antigravity.setApiToken",
+        "title": "Antigravity: Set Access Token"
+      },
+      {
+        "command": "antigravity.checkForUpdates",
+        "title": "Antigravity: Check for Updates"
+      },
+      {
+        "command": "antigravity.setDeviceTag",
+        "title": "Antigravity: Set Active Device Tag"
+      }
+    ],
+    "configurationDefaults": {
+      "terminal.integrated.gpuAcceleration": "on",
+      "terminal.integrated.copyOnSelection": true,
+      "terminal.integrated.scrollback": 100000,
+      "terminal.integrated.smoothScrolling": false
+    }
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ganeshadhikarisrinivas/agentn-unified-agents.git"
+  },
+  "homepage": "https://github.com/ganeshadhikarisrinivas/agentn-unified-agents#readme",
+  "bugs": {
+    "url": "https://github.com/ganeshadhikarisrinivas/agentn-unified-agents/issues"
+  },
+  "keywords": [
+    "agents",
+    "claude code",
+    "agy",
+    "llama.cpp",
+    "local llm",
+    "code-server"
+  ],
+  "categories": [
+    "AI",
+    "Other"
+  ]
+}
