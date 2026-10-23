@@ -1,0 +1,12 @@
+build.sh
+deploy-vps.sh
+systemd/**
+.vscodeignore
+.git
+.gitignore
+**/__pycache__/**
+*.vsix
+e2e/**
+.github/**
+CONTRIBUTING.md
+NOTICE.md
