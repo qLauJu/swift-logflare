@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""agy-chats-index: one chat history for agy and Claude Code, all devices (source: antigravity-master/bin/agy-chats-index).
+
+Prints JSON {"chats": [{id, cli, device, title, workspace, model, updated, live, key, path}]} newest first.
+  agy     : agy-manager status (VPS agy DBs, incl. synced Mac/iPad chats)
+  Claude  : ~/.claude/projects/*/*.jsonl of VPS root ("VPS"), the code-server container ("code-server"),
+            and sessions uploaded from the Mac (/root/.agy-claude-sync/<device>/projects/...)
+  live    : a dtach session for the chat answers right now (agy-chat ls)
+Claude rows are cached by (path, size, mtime) so big session files are read once.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOTS = [
+    ("VPS", "/root/.claude/projects"),
+    ("code-server", "/opt/sites/data/code-home/.claude/projects"),
+]
+SYNC_ROOT = "/root/.agy-claude-sync"
+CACHE = "/root/.cache/agy-chats-index.json"
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NOISE = re.compile(r"^\s*(<(command-|local-command|system-reminder|bash-|user-memory)|Caveat:|\[Request interrupted)", re.I)
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    return ""
+
+
+def scan_claude(path):
+    """Title, cwd, model, first/last time from a Claude Code session file (reads head + tail only)."""
+    info = {"title": "", "workspace": "", "model": "", "summary": ""}
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(400_000)
+            if size > 800_000:
+                f.seek(size - 400_000)
+            tail = f.read() if size > 400_000 else b""
+    except OSError:
+        return None
+    for chunk in (head, tail):
+        for raw in chunk.splitlines():
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            t = d.get("type")
+            if t == "summary" and d.get("summary"):
+                info["summary"] = d["summary"]
+            if d.get("cwd") and not info["workspace"]:
+                info["workspace"] = d["cwd"]
+            msg = d.get("message") or {}
+            if t == "assistant" and msg.get("model") and msg.get("model") != "<synthetic>":
+                info["model"] = msg["model"]
+            if t == "user" and not info["title"] and not d.get("isMeta") and not d.get("isSidechain"):
+                txt = re.sub(r"</?pasted_content[^>]*>", " ", text_of(msg.get("content"))).strip()
+                if txt and not NOISE.match(txt):
+                    info["title"] = " ".join(txt.split())[:120]
+    info["title"] = info["summary"] or info["title"] or "(untitled Claude chat)"
+    info.pop("summary")
+    return info
+
+
+def claude_rows(cache):
+    roots = list(ROOTS)
+    for d in sorted(glob.glob(os.path.join(SYNC_ROOT, "*", "projects"))):
+        roots.append((os.path.basename(os.path.dirname(d)), d))
+    rows, seen = [], {}
+    for device, root in roots:
+        for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
+            sid = os.path.basename(path)[:-6]
+            if not UUID.match(sid):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            ck = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+            info = cache.get(ck)
+            if info is None:
+                info = scan_claude(path)
+                if info is None:
+                    continue
+                cache[ck] = info
+            row = {"id": sid, "cli": "claude", "device": device, "updated": int(st.st_mtime), "path": path,
+                   "project": os.path.basename(os.path.dirname(path)), **info}
+            # the same session can exist on two hosts (copied for a resume): keep the newest copy
+            if sid in seen and seen[sid]["updated"] >= row["updated"]:
+                continue
+            seen[sid] = row
+    rows = list(seen.values())
+    return rows
+
+
+def agy_rows():
+    try:
+        out = subprocess.run(["python3", "/root/.local/bin/agy-manager.py", "status"], capture_output=True, text=True, timeout=30).stdout
+        data = json.loads(out[out.index("{"):])
+    except Exception:
+        return []
+    rows = []
+    conv_dir = "/root/.gemini/antigravity-cli/conversations"
+    for c in data.get("chats", []):
+        # agy's caches can still name chats that no longer exist (no database, no brain folder): they cannot be
+        # opened, so they are not listed (nothing is deleted)
+        cid = c.get("id") or ""
+        if cid and not os.path.exists(os.path.join(conv_dir, f"{cid}.db")) and not os.path.isdir(os.path.join(os.path.dirname(conv_dir), "brain", cid)):
+            continue
+        tag = c.get("tag") or "VPS"
+        rows.append({"id": c.get("id"), "cli": "agy", "device": "VPS" if tag in ("iPad", "Linux") else tag,
+                     "title": c.get("title") or "(untitled agy chat)", "workspace": c.get("workspace") or "/root",
+                     "model": "", "updated": int(float(c.get("updated") or 0)), "tag": tag})
+    return rows
+
+
+CONTAINER_CHAT_DIR = "/opt/sites/data/code-home/.cache/agy-chats"
+
+
+def live_sessions():
+    """Chat sessions on VPS root and in the code-server container (Claude chats run there)."""
+    rows = []
+    for d, host in ((None, "VPS"), (CONTAINER_CHAT_DIR, "code-server")):
+        if d and not os.path.isdir(d):
+            continue
+        env = dict(os.environ, **({"AGY_CHAT_DIR": d} if d else {}))
+        try:
+            out = subprocess.run(["/root/.local/bin/agy-chat", "ls", "--json"], capture_output=True, text=True, timeout=10, env=env).stdout
+            rows += [dict(s, host=host) for s in json.loads(out).get("sessions", [])]
+        except Exception:
+            pass
+    return rows
+
+
+def main():
+    try:
+        cache = json.load(open(CACHE))
+    except Exception:
+        cache = {}
+    rows = agy_rows() + claude_rows(cache)
+    live = {}
+    for s in live_sessions():
+        if s.get("chatId"):
+            live[(s["cli"], s["chatId"])] = s
+    for r in rows:
+        s = live.get((r["cli"], r["id"]))
+        r["live"] = bool(s and s.get("live"))
+        if s:
+            r["key"] = s["key"]
+    # sessions that have no history row yet (a brand-new chat before its first message)
+    known = {(r["cli"], r["id"]) for r in rows}
+    for s in live_sessions():
+        if (s["cli"], s.get("chatId")) not in known:
+            rows.append({"id": s.get("chatId") or s["key"], "cli": s["cli"], "device": s.get("host", "VPS"), "title": "(new chat)",
+                         "workspace": s.get("cwd"), "model": "", "updated": s.get("started", 0), "live": bool(s.get("live")), "key": s["key"]})
+    try:
+        titles = json.load(open("/root/.agy-chat-titles.json"))
+    except Exception:
+        titles = {}
+    for r in rows:
+        t = titles.get(f"{r['cli']}:{r['id']}")
+        if t:
+            r["title"] = t
+    rows.sort(key=lambda r: -(r.get("updated") or 0))
+    # keep the cache to entries that still exist
+    keep = {k: v for k, v in cache.items() if os.path.exists(k.split("|")[0])}
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(CACHE + ".tmp", "w") as f:
+        json.dump(keep, f)
+    os.replace(CACHE + ".tmp", CACHE)
+    json.dump({"chats": rows}, sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

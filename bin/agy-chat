@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""agy-chat: one persistent dtach session per chat (agy CLI or Claude Code CLI).
+
+Single persistence layer for terminal-first chats (no tmux). Each chat runs in
+  <dir>/<key>.sock   dtach socket (CLI stays alive across disconnects)
+  <dir>/<key>.json   metadata {key, cli, cwd, chatId, pid, started, local, ...}
+  <dir>/<key>.log    agy --log-file (used to learn the id of a new agy chat)
+where <dir> is /run/agy-chats (root) or ~/.cache/agy-chats.
+
+  agy-chat open  --cli agy|claude [--id ID] [--cwd DIR] [--local] [--chat-env K=V ...] [-- CLI ARGS...]
+        Attach if the chat's session is alive, otherwise start it (resuming ID when given).
+  agy-chat ls [--json]           list sessions with live state
+  agy-chat end KEY|ID            stop the CLI process
+  agy-chat key KEY|ID            print the session key for a chat id
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+DIR = os.environ.get("AGY_CHAT_DIR") or ("/run/agy-chats" if IS_ROOT and os.path.isdir("/run") else os.path.expanduser("~/.cache/agy-chats"))
+UUID_RE = re.compile(r"Created conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+AGY_ENV = "/root/.agy_env"
+
+
+def agy_token():
+    """The API token from ~/.agy_api_token (first word); used for {agy_token} so it never sits on a command line."""
+    for f in (os.path.expanduser("~/.agy_api_token"), "/root/.agy_api_token"):
+        try:
+            words = open(f).read().split()
+            if words:
+                return words[0]
+        except OSError:
+            pass
+    return ""
+
+
+def dtach_bin():
+    for cand in (shutil.which("dtach"), os.path.expanduser("~/.local/bin/dtach"), "/usr/bin/dtach", "/opt/homebrew/bin/dtach"):
+        if cand and os.path.exists(cand):
+            return cand
+    sys.exit("agy-chat: dtach is not installed")
+
+
+def p(key, ext):
+    return os.path.join(DIR, f"{key}.{ext}")
+
+
+def read_meta(key):
+    try:
+        with open(p(key, "json")) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def write_meta(meta):
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    tmp = p(meta["key"], "json") + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f)
+    os.replace(tmp, p(meta["key"], "json"))
+
+
+def sock_alive(path):
+    if not os.path.exists(path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def resolve_agy_id(meta):
+    """A new agy chat learns its conversation id from its own log file (last 'Created conversation')."""
+    if meta.get("cli") != "agy":
+        return meta.get("chatId")
+    try:
+        with open(p(meta["key"], "log"), errors="ignore") as f:
+            ids = UUID_RE.findall(f.read())
+        if ids and ids[-1] != meta.get("chatId"):
+            meta["chatId"] = ids[-1]
+            write_meta(meta)
+    except OSError:
+        pass
+    return meta.get("chatId")
+
+
+def all_sessions():
+    out = []
+    if not os.path.isdir(DIR):
+        return out
+    for name in sorted(os.listdir(DIR)):
+        if not name.endswith(".json"):
+            continue
+        meta = read_meta(name[:-5])
+        if not meta:
+            continue
+        resolve_agy_id(meta)
+        # the socket decides: it answers across the container boundary, a pid may belong to another PID namespace
+        alive = sock_alive(p(meta["key"], "sock"))
+        if not alive:
+            # dead session: tidy the socket/meta so the list never shows ghosts
+            for ext in ("sock", "json", "log", "pid"):
+                try:
+                    os.unlink(p(meta["key"], ext))
+                except OSError:
+                    pass
+            continue
+        meta["live"] = alive
+        out.append(meta)
+    return out
+
+
+def find_key(ref):
+    if read_meta(ref):
+        return ref
+    for m in all_sessions():
+        if m.get("chatId") == ref or (m.get("chatId") or "").startswith(ref):
+            return m["key"]
+    return None
+
+
+def build_cli_cmd(cli, chat_id, is_new, cli_args, key):
+    if cli == "agy":
+        exe = "/root/.local/bin/agy" if os.path.exists("/root/.local/bin/agy") else "agy"
+        args = [exe, "--log-file", p(key, "log")]
+        if chat_id and not is_new:
+            args += ["--conversation", chat_id]
+        return args + cli_args
+    exe = os.path.expanduser("~/.local/bin/claude")
+    exe = exe if os.path.exists(exe) else "claude"
+    args = [exe]
+    if chat_id and not is_new:
+        args += ["--resume", chat_id]
+    elif chat_id:
+        args += ["--session-id", chat_id]
+    return args + cli_args
+
+
+def claude_session_exists(chat_id):
+    base = os.path.expanduser("~/.claude/projects")
+    try:
+        return any(os.path.exists(os.path.join(base, d, f"{chat_id}.jsonl")) for d in os.listdir(base))
+    except OSError:
+        return False
+
+
+def cmd_open(a):
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    cli_args = a.cli_args[1:] if a.cli_args[:1] == ["--"] else a.cli_args
+    live_by_id = find_key(a.id) if a.id else None  # a chat started as "new" lives under its launch key
+    if live_by_id and sock_alive(p(live_by_id, "sock")):
+        attach(live_by_id)
+        return
+    key = a.key or live_by_id
+    if not key and a.id:
+        key = f"{a.cli}-{a.id}"
+    if key and sock_alive(p(key, "sock")):
+        attach(key)
+        return
+    prev = read_meta(key) if key else None
+    chat_id = a.id or (prev or {}).get("chatId")
+    if a.cli == "claude":
+        is_new = not (chat_id and claude_session_exists(chat_id))
+        chat_id = chat_id or str(uuid.uuid4())
+    else:
+        is_new = not chat_id
+    if not key:
+        key = f"{a.cli}-{chat_id or 'new-' + uuid.uuid4().hex[:8]}"
+    cwd = a.cwd if a.cwd and os.path.isdir(a.cwd) else (os.path.expanduser("~") if not IS_ROOT else "/root")
+    chat_env = dict(kv.split("=", 1) for kv in (a.chat_env or []) if "=" in kv)
+    chat_env = {k: v.replace("{key}", key).replace("{agy_token}", agy_token()) for k, v in chat_env.items()}
+    chat_env["AGENT_CHAT_KEY"] = key
+    argv = build_cli_cmd(a.cli, chat_id, is_new, cli_args, key)
+    env_prefix = " ".join(f"export {k}={shlex.quote(v)};" for k, v in chat_env.items())
+    src = f"[ -f {AGY_ENV} ] && . {AGY_ENV};" if os.path.exists(AGY_ENV) else ""
+    inner = (
+        f"{src} {env_prefix} cd {shlex.quote(cwd)} || cd ~; "
+        f"echo $$ > {shlex.quote(p(key, 'pid'))}; exec {' '.join(shlex.quote(x) for x in argv)}"
+    )
+    write_meta({
+        "key": key, "cli": a.cli, "cwd": cwd, "chatId": chat_id, "pid": 0,
+        "started": int(time.time()), "local": bool(a.local),
+        "model": chat_env.get("AGENT_MODEL", ""), "args": cli_args,
+    })
+    # dtach: -c create+attach, -E no detach key, -z no ^Z handling, -r winch -> CLI redraws on (re)attach
+    proc = subprocess.Popen([dtach_bin(), "-n", p(key, "sock"), "-E", "-z", "-r", "winch", "bash", "-lc", inner])
+    proc.wait()
+    for _ in range(50):
+        if os.path.exists(p(key, "pid")):
+            break
+        time.sleep(0.05)
+    meta = read_meta(key) or {}
+    try:
+        meta["pid"] = int(open(p(key, "pid")).read().strip())
+    except Exception:
+        pass
+    write_meta(meta)
+    attach(key)
+
+
+def attach(key):
+    sys.stdout.write(f"\x1b]0;{key}\x07")
+    sys.stdout.flush()
+    rc = subprocess.call([dtach_bin(), "-a", p(key, "sock"), "-E", "-z", "-r", "winch"])
+    if not sock_alive(p(key, "sock")):
+        print(f"\n--- chat {key} ended ---")
+    sys.exit(rc)
+
+
+def cmd_ls(a):
+    rows = all_sessions()
+    if a.json:
+        print(json.dumps({"dir": DIR, "sessions": rows}))
+        return
+    if not rows:
+        print("no chat sessions")
+        return
+    for m in rows:
+        print(f"{'●' if m['live'] else '○'} {m['key']:<48} {m['cli']:<7} {m.get('chatId') or '-':<38} {m['cwd']}")
+
+
+def cmd_end(a):
+    key = find_key(a.ref)
+    if not key:
+        print(json.dumps({"ok": False, "error": f"no session for {a.ref}"}))
+        sys.exit(1)
+    meta = read_meta(key) or {}
+    if meta:
+        resolve_agy_id(meta)
+    pid = int(meta.get("pid") or 0)
+    if pid and pid_alive(pid):
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(30):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+    for _ in range(20):
+        if not sock_alive(p(key, "sock")):
+            break
+        time.sleep(0.1)
+    all_sessions()  # tidy
+    print(json.dumps({"ok": True, "key": key, "chatId": meta.get("chatId")}))
+
+
+def cmd_key(a):
+    key = find_key(a.ref)
+    print(key or "")
+    sys.exit(0 if key else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agy-chat")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("open")
+    o.add_argument("--cli", choices=["agy", "claude"], required=True)
+    o.add_argument("--id")
+    o.add_argument("--key")
+    o.add_argument("--cwd")
+    o.add_argument("--local", action="store_true")
+    o.add_argument("--chat-env", action="append")
+    o.add_argument("cli_args", nargs=argparse.REMAINDER)
+    o.set_defaults(fn=cmd_open)
+    l = sub.add_parser("ls")
+    l.add_argument("--json", action="store_true")
+    l.set_defaults(fn=cmd_ls)
+    e = sub.add_parser("end")
+    e.add_argument("ref")
+    e.set_defaults(fn=cmd_end)
+    k = sub.add_parser("key")
+    k.add_argument("ref")
+    k.set_defaults(fn=cmd_key)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

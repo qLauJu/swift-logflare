@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# agy-local-exec: run one task on the local model (executor for the local-orchestrator agent).
+# The proxy (:8085) is the systemd unit agy-gemini-proxy; this script never starts its own copy.
+# The executor inherits AGENT_CHAT_KEY from the calling chat, so its turns count as that chat (lease).
+set -euo pipefail
+
+CWD="$PWD"
+EFFORT="${LOCAL_EFFORT:-medium}"
+PROMPT_FILE=""
+PROMPT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd) CWD="$2"; shift 2 ;;
+    --effort) EFFORT="$2"; shift 2 ;;
+    --file) PROMPT_FILE="$2"; shift 2 ;;
+    --) shift; PROMPT="$*"; break ;;
+    -*) echo "Unknown flag: $1" >&2; exit 2 ;;
+    *) PROMPT="${PROMPT:+$PROMPT }$1"; shift ;;
+  esac
+done
+
+if [[ -n "$PROMPT_FILE" ]]; then
+  PROMPT="$(cat "$PROMPT_FILE")"
+elif [[ -z "$PROMPT" && ! -t 0 ]]; then
+  PROMPT="$(cat)"
+fi
+if [[ -z "$PROMPT" ]]; then
+  echo "Usage: agy-local-exec [--cwd <dir>] [--effort <low|medium|high|xhigh>] [--file <path>] [prompt]" >&2
+  exit 2
+fi
+
+PROXY="http://127.0.0.1:8085"
+STOP_MSG="STOP: do not retry and do not do the task yourself; tell the user to press Load in the extension's model card (or run: llm load)."
+
+# Preflight 1: proxy (systemd)
+if ! curl -sf --max-time 2 "$PROXY/" >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && [[ $EUID -eq 0 ]]; then systemctl start agy-gemini-proxy >/dev/null 2>&1 || true; sleep 1; fi
+  if ! curl -sf --max-time 2 "$PROXY/" >/dev/null 2>&1; then
+    echo "EXECUTOR_UNAVAILABLE: the local-model proxy on :8085 is down (systemctl status agy-gemini-proxy). $STOP_MSG"
+    exit 75
+  fi
+fi
+
+# Preflight 2: model server reachable (GET /v1/models never queues behind a running generation)
+LIVE_URL="$(curl -sf --max-time 2 "$PROXY/" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("live_url",""))' 2>/dev/null || true)"
+if [[ -z "$LIVE_URL" ]]; then
+  echo "EXECUTOR_UNAVAILABLE: the local model is unloaded (no endpoint published by the Mac bridge). $STOP_MSG"
+  exit 75
+fi
+BASE_URL="${LIVE_URL%/v1/chat/completions}"
+AUTH=()
+[[ -r "$HOME/.llama_api_key" ]] && AUTH=(-H "Authorization: Bearer $(tr -d '\r\n' < "$HOME/.llama_api_key")")
+PRE_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${AUTH[@]}" "$BASE_URL/v1/models" 2>/dev/null || true)"
+if [[ "$PRE_CODE" != "200" ]]; then
+  echo "EXECUTOR_UNAVAILABLE: local model endpoint answered HTTP ${PRE_CODE:-000}. $STOP_MSG"
+  exit 75
+fi
+
+AGY_BIN="$(command -v agy 2>/dev/null || echo "$HOME/.local/bin/agy")"
+[[ -x "$AGY_BIN" ]] || { echo "Error: agy binary not found." >&2; exit 1; }
+
+case "$EFFORT" in
+  low|medium|high|xhigh) EFF="$EFFORT" ;;
+  max) EFF="xhigh" ;;
+  *) EFF="medium" ;;
+esac
+
+cd "$CWD"
+set +e
+GOOGLE_GEMINI_BASE_URL="$PROXY/c/${AGENT_CHAT_KEY:-exec-$$}/e/$EFF" \
+GEMINI_API_KEY="local" \
+perl -e 'alarm shift; exec @ARGV' "${AGY_EXEC_TIMEOUT:-900}" "$AGY_BIN" --settings '{"modelProvider":"gemini"}' --dangerously-skip-permissions --effort "$EFF" -p "$PROMPT"
+EXIT_CODE=$?
+if [[ "$EXIT_CODE" == "142" ]]; then echo "EXECUTOR_TIMEOUT: local executor exceeded ${AGY_EXEC_TIMEOUT:-900}s. STOP: do not retry blindly; report to the user."; fi
+set -e
+
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo ""
+  echo "--- git status --short ---"
+  git status --short || true
+fi
+exit "$EXIT_CODE"

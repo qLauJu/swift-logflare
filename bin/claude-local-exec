@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# claude-local-exec: run one task with Claude Code on the local model (executor for the Claude local-orchestrator agent).
+# Inherits AGENT_CHAT_KEY from the calling chat, so its turns count as that chat on the local model (single-active-chat rule).
+#   usage: claude-local-exec [--cwd DIR] [--file PROMPT_FILE] [prompt]   (or the prompt on stdin)
+set -euo pipefail
+CWD="$PWD"; PROMPT_FILE=""; PROMPT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd) CWD="$2"; shift 2 ;;
+    --file) PROMPT_FILE="$2"; shift 2 ;;
+    --) shift; PROMPT="$*"; break ;;
+    -*) echo "Unknown flag: $1" >&2; exit 2 ;;
+    *) PROMPT="${PROMPT:+$PROMPT }$1"; shift ;;
+  esac
+done
+if [[ -n "$PROMPT_FILE" ]]; then PROMPT="$(cat "$PROMPT_FILE")"; elif [[ -z "$PROMPT" && ! -t 0 ]]; then PROMPT="$(cat)"; fi
+[[ -n "$PROMPT" ]] || { echo "Usage: claude-local-exec [--cwd <dir>] [--file <path>] [prompt]" >&2; exit 2; }
+
+STOP_MSG="STOP: do not retry and do not do the task yourself; tell the user to press Load in the extension's model card (or run: llm load)."
+# where the local model is reached from here: VPS root -> relay on loopback; Mac -> gate; code-server container -> public relay + token
+TOKEN=""; DEVICE=""
+if [[ -n "${AGY_LLM_BASE:-}" ]]; then BASE="$AGY_LLM_BASE"
+elif [[ -d /root/.gemini && $EUID -eq 0 ]]; then BASE="http://127.0.0.1:5690/v1/agy/llama/proxy"
+elif [[ "$(uname)" == "Darwin" ]]; then BASE="http://127.0.0.1:8081"
+else BASE="https://api.agentn.co/v1/agy/llama/proxy"; TOKEN="$(awk '{print $1; exit}' "$HOME/.agy_api_token" 2>/dev/null)"; DEVICE="code-server"; fi
+AUTH=(); [[ -n "$TOKEN" ]] && AUTH=(-H "Authorization: Bearer $TOKEN")
+CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${AUTH[@]}" "$BASE/health" 2>/dev/null || true)"
+if [[ "$CODE" != "200" ]]; then
+  echo "EXECUTOR_UNAVAILABLE: local model not reachable (HTTP ${CODE:-000}). $STOP_MSG"; exit 75
+fi
+CLAUDE_BIN="$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
+[[ -x "$CLAUDE_BIN" ]] || { echo "Error: claude not found." >&2; exit 1; }
+
+cd "$CWD"
+set +e
+ANTHROPIC_BASE_URL="$BASE/c/${AGENT_CHAT_KEY:-exec-$$}" ANTHROPIC_AUTH_TOKEN="${TOKEN:-local}" \
+ANTHROPIC_CUSTOM_HEADERS="${DEVICE:+X-Agent-Device: $DEVICE}" \
+ANTHROPIC_MODEL=local-llm ANTHROPIC_DEFAULT_OPUS_MODEL=local-llm ANTHROPIC_DEFAULT_SONNET_MODEL=local-llm \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=local-llm CLAUDE_CODE_SUBAGENT_MODEL=local-llm \
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 API_TIMEOUT_MS=3600000 CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 \
+perl -e 'alarm shift; exec @ARGV' "${CLAUDE_EXEC_TIMEOUT:-900}" "$CLAUDE_BIN" -p "$PROMPT" \
+  --permission-mode acceptEdits --allowedTools "Bash Read Edit Write Glob Grep" --output-format text
+EXIT_CODE=$?
+[[ "$EXIT_CODE" == "142" ]] && echo "EXECUTOR_TIMEOUT: local executor exceeded ${CLAUDE_EXEC_TIMEOUT:-900}s. STOP: do not retry blindly; report to the user."
+set -e
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo; echo "--- git status --short ---"; git status --short || true; fi
+exit "$EXIT_CODE"
