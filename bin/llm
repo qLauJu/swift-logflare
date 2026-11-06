@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""llm: see which chats are on the local model, and act on them (source: antigravity-master/bin/llm).
+
+  llm                         status + chats on the local model
+  llm suspend  <chat>         Suspend: free compute, keep the saved state
+  llm release  <chat>         Release: drop the saved state (the chat re-reads its prompt next time)
+  llm end      <chat>         End chat: stop the CLI process
+  llm resume   <chat>         make this chat the active one (also happens when you focus/type in it)
+  llm unload                  Unload model: stop the server for everyone
+  llm load [lfm25|inkling] [ctx]   e.g. llm load lfm25 64k
+  llm lock on|off             pin model + ctx (others cannot switch them)
+  llm gpu 20|21|22            GPU memory cap in GiB (needs the one-time sudoers rule on the Mac)
+  llm --json                  raw status
+<chat> = row number from the list (1, 2, ...), chat key, or the start of the chat id / title.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+GATE = "http://127.0.0.1:8081"
+
+
+def token():
+    t = os.environ.get("AGY_API_TOKEN", "").strip()
+    if t:
+        return t.split()[0]
+    for p in (os.path.expanduser("~/.agy_api_token"), "/root/.agy_api_token"):
+        try:
+            words = open(p).read().split()
+            if words:
+                return words[0]
+        except OSError:
+            pass
+    return ""
+
+
+def http(method, url, body=None, headers=None, timeout=420):
+    if method == "POST" and body is None:
+        body = {}  # the API rejects an empty JSON body
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except Exception:
+            return {"ok": False, "error": f"HTTP {e.code}"}
+
+
+def reachable(url):
+    try:
+        urllib.request.urlopen(url, timeout=2)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+class Api:
+    """VPS API (titles + VPS chat processes). Direct gate when only that is reachable (Mac offline from the VPS)."""
+
+    def __init__(self):
+        self.tok = token()
+        base = os.environ.get("AGY_API_URL", "")
+        if not base:
+            base = "http://127.0.0.1:5690" if reachable("http://127.0.0.1:5690/health") else "https://api.agentn.co"
+        self.base = base.rstrip("/")
+        self.direct = False
+        if not self.tok or not reachable(self.base + "/health"):
+            if reachable(GATE + "/agy/status"):
+                self.direct = True
+
+    def call(self, method, path, body=None):
+        if self.direct:
+            gpath = {"/status": "/agy/status"}.get(path, "/agy" + path)
+            return http(method, GATE + gpath, body)
+        return http(method, self.base + "/v1/llm" + path, body, {"Authorization": f"Bearer {self.tok}"})
+
+
+def gib(b):
+    return f"{(b or 0) / 1024 ** 3:.1f}"
+
+
+def mb(b):
+    return f"{(b or 0) / 1e6:.0f} MB" if b else "-"
+
+
+def ago(ts):
+    if not ts:
+        return "-"
+    s = int(time.time() - ts)
+    return f"{s}s ago" if s < 90 else f"{s // 60}m ago" if s < 5400 else f"{s // 3600}h ago" if s < 172800 else f"{s // 86400}d ago"
+
+
+def short_key(key):
+    """Same 6-character id as the terminal tab name (AGY · root · abc123)."""
+    import re
+    m = re.match(r"^(?:agy|claude)-(?:new-)?([0-9a-z]+)", key)
+    return (m.group(1) if m else key)[-6:]
+
+
+DOT = {"active": "●", "queued": "◐", "suspended": "○", "idle": "·"}
+
+
+def show(st):
+    if st.get("error") and "state" not in st:
+        print("error:", st["error"])
+        return
+    g, m, lock = st.get("gpu") or {}, st.get("mem") or {}, st.get("lock") or {}
+    cap = g.get("wired_limit_mb")
+    lk = f"locked by {lock.get('by')}" if lock.get("on") else "unlocked"
+    print(f"{st.get('model_label', st.get('model'))} · ctx {int(st.get('ctx') or 0) // 1024}k · {st.get('state')} · {lk}"
+          f" · GPU cap {cap / 1024 if cap else '?'} GiB{'' if g.get('sudo_ok') else ' (cap button needs the sudoers rule)'}")
+    print(f"memory: wired {gib(m.get('wired_bytes'))}/{gib(m.get('total_bytes'))} GiB · swap {m.get('swap_used_mb', 0) / 1024:.1f}/{m.get('swap_total_mb', 0) / 1024:.1f} GiB"
+          f" · saved state {mb((st.get('slots') or {}).get('used_bytes'))}")
+    chats = st.get("chats") or []
+    if not chats:
+        print("\nno chats on the local model")
+        return
+    print(f"\n{'#':>2}  {'CHAT  ·id':<44} {'CLI':<7}{'DEVICE':<7}{'STATE':<12}{'SAVED':>8}  LAST USE")
+    for i, c in enumerate(chats, 1):
+        title = f"{(c.get('title') or c.get('key'))[:35]} ·{short_key(c.get('key', ''))}"
+        state = c.get("state", "?") + (" (running)" if c.get("running") else "")
+        print(f"{i:>2}  {title:<44} {c.get('cli', ''):<7}{c.get('device', ''):<7}{DOT.get(c.get('state'), ' ')} {state:<10}{mb(c.get('slot_bytes')):>8}  {ago(c.get('last_use'))}")
+    print("\nSuspend / Release / End chat:  llm suspend|release|end <#>    Unload model:  llm unload")
+
+
+def find(st, ref):
+    chats = st.get("chats") or []
+    if ref.isdigit() and 1 <= int(ref) <= len(chats):
+        return chats[int(ref) - 1]["key"]
+    for c in chats:
+        if ref in (c.get("key"), c.get("chatId")):
+            return c["key"]
+    low = ref.lower()
+    hits = [c for c in chats if (c.get("key") or "").startswith(ref) or (c.get("chatId") or "").startswith(ref)
+            or short_key(c.get("key") or "") == ref or low in (c.get("title") or "").lower()]
+    if len(hits) == 1:
+        return hits[0]["key"]
+    sys.exit(f"no single chat matches '{ref}' ({len(hits)} matches); use the row number from `llm`")
+
+
+def parse_ctx(v):
+    v = v.lower().rstrip("k")
+    n = int(v)
+    return n * 1024 if n <= 1024 else n
+
+
+def main(argv):
+    api = Api()
+    if not argv or argv[0] in ("status", "ls", "chats"):
+        show(api.call("GET", "/status"))
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if cmd == "--json":
+        print(json.dumps(api.call("GET", "/status"), indent=2))
+        return
+    if cmd in ("suspend", "release", "end", "resume"):
+        if not rest:
+            sys.exit(f"usage: llm {cmd} <chat>")
+        key = find(api.call("GET", "/status"), rest[0])
+        res = api.call("POST", f"/chats/{key}/{cmd}")
+    elif cmd == "unload":
+        res = api.call("POST", "/unload")
+    elif cmd == "load":
+        body = {}
+        for a in rest:
+            if a in ("lfm25", "inkling"):
+                body["model"] = a
+            else:
+                body["ctx"] = parse_ctx(a)
+        print("loading… (Inkling can take a minute)")
+        res = api.call("POST", "/load", body)
+    elif cmd == "lock":
+        res = api.call("POST", "/lock", {"on": (rest[:1] or ["on"])[0] != "off", "by": os.environ.get("AGENT_CHAT_KEY") or "terminal"})
+    elif cmd == "gpu":
+        if not rest:
+            sys.exit("usage: llm gpu 20|21|22")
+        res = api.call("POST", "/gpu-cap", {"mb": int(float(rest[0]) * 1024)})
+    else:
+        sys.exit(__doc__)
+    print(("ok" if res.get("ok") else "FAILED") + ("" if res.get("ok") else f": {res.get('error')}"))
+    show(api.call("GET", "/status"))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
