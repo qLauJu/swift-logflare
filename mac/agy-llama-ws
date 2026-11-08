@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Persistent outbound WebSocket bridge: wss://api.agentn.co/v1/agy/llama/ws <-> agy-llm-gate 127.0.0.1:8081.
+Source: antigravity-master/mac/agy-llama-ws (launchd com.agy.llama-ws keeps it running).
+The VPS relays HTTP requests over this socket; the gate in front of llama-server applies the single-active-chat
+rule and serves the control API (/agy/*). Requests from here are tagged X-Agent-Device: VPS."""
+import asyncio
+import base64
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+WS_HOST = "api.agentn.co"
+WS_PORT = 443
+WS_PATH = "/v1/agy/llama/ws"
+LOCAL_BASE = os.environ.get("GATE_URL", "http://127.0.0.1:8081")
+LOG_PATH = os.path.expanduser("~/logs/llama_ws.log")
+
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    with open(LOG_PATH, "a") as f:
+        f.write(f"{msg}\n")
+
+
+def get_token():
+    t = os.environ.get("AGY_API_TOKEN", "").strip()
+    if t:
+        return t
+    p = os.path.expanduser("~/.agy_api_token")
+    if os.path.exists(p):
+        words = open(p).read().split()
+        return words[0] if words else ""
+    return ""
+
+
+def get_llama_key():
+    p = os.path.expanduser("~/.llama_api_key")
+    if os.path.exists(p):
+        return open(p).read().strip()
+    return ""
+
+
+async def ws_send_frame(writer, opcode, payload_bytes):
+    length = len(payload_bytes)
+    mask = os.urandom(4)
+    header = bytearray([0x80 | opcode])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload_bytes))
+    writer.write(bytes(header) + masked)
+    await writer.drain()
+
+
+async def ws_recv_frame(reader):
+    b1, b2 = await reader.readexactly(2)
+    opcode = b1 & 0x0F
+    masked = (b2 & 0x80) != 0
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    mask = await reader.readexactly(4) if masked else None
+    data = await reader.readexactly(length)
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+
+# request id -> http.client connection, so a cancel from the VPS (client left) can hang up on the gate
+_inflight = {}
+_inflight_lock = threading.Lock()
+
+
+def cancel_request(req_id):
+    with _inflight_lock:
+        sock = _inflight.pop(req_id, None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # the gate sees the client gone: leaves the queue / stops generating
+        except OSError:
+            pass
+        log(f"cancelled {req_id[:8]}")
+
+
+def forward_sync(req_msg, loop, writer, lock):
+    req_id = req_msg["id"]
+    u = urllib.parse.urlsplit(LOCAL_BASE)
+    headers = dict(req_msg.get("headers") or {})
+    for k in list(headers.keys()):
+        if k.lower() in ("host", "authorization", "content-length", "connection"):
+            del headers[k]
+    llama_key = get_llama_key()
+    if llama_key:
+        headers["Authorization"] = f"Bearer {llama_key}"
+    if not any(k.lower() == "x-agent-device" for k in headers):
+        headers["X-Agent-Device"] = "VPS"  # code-server chats tag themselves
+    body = req_msg.get("body", "").encode("utf-8") if req_msg.get("body") else None
+
+    def send_json(obj):
+        fut = asyncio.run_coroutine_threadsafe(_send_locked(writer, lock, obj), loop)
+        fut.result(timeout=30)
+
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=3600)
+    try:
+        conn.connect()
+        # keep our own reference: http.client drops conn.sock in getresponse() when the reply says Connection: close
+        with _inflight_lock:
+            _inflight[req_id] = conn.sock
+        conn.request(req_msg.get("method", "GET"), req_msg["path"], body=body, headers=headers)
+        resp = conn.getresponse()
+        resp_headers = {k: v for k, v in resp.getheaders() if k.lower() not in ("transfer-encoding", "connection")}
+        send_json({"id": req_id, "type": "head", "status": resp.status, "headers": resp_headers})
+        while True:
+            chunk = resp.readline()
+            if not chunk:
+                break
+            send_json({"id": req_id, "type": "chunk", "data": base64.b64encode(chunk).decode("ascii")})
+        send_json({"id": req_id, "type": "end"})
+    except Exception as e:
+        with _inflight_lock:
+            cancelled = req_id not in _inflight
+        if not cancelled:
+            try:
+                send_json({"id": req_id, "type": "error", "message": str(e)})
+            except Exception:
+                pass
+    finally:
+        with _inflight_lock:
+            _inflight.pop(req_id, None)
+        conn.close()
+
+
+async def _send_locked(writer, lock, obj):
+    async with lock:
+        await ws_send_frame(writer, 0x1, json.dumps(obj).encode("utf-8"))
+
+
+def _gate_load(ctx):
+    req = urllib.request.Request(LOCAL_BASE + "/agy/load", data=json.dumps({"ctx": ctx}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=400) as r:
+            return json.loads(r.read()).get("ok", False)
+    except Exception as e:
+        log(f"gate load failed: {e}")
+        return False
+
+
+async def _apply_ctx(c, writer, lock):
+    """Legacy set_ctx message (old extensions): same as Load with this context on the gate."""
+    ok = await asyncio.get_running_loop().run_in_executor(None, _gate_load, c)
+    log(f"ctx={c} ready={ok}")
+    await _send_locked(writer, lock, {"type": "ctx_ready", "ctx": c, "ok": ok})
+
+
+def schedule_ctx(c, writer, lock):
+    asyncio.create_task(_apply_ctx(c, writer, lock))
+
+
+async def run_once():
+    token = get_token()
+    ctx = ssl.create_default_context()
+    reader, writer = await asyncio.open_connection(WS_HOST, WS_PORT, ssl=ctx)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    handshake = (
+        f"GET {WS_PATH} HTTP/1.1\r\n"
+        f"Host: {WS_HOST}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    writer.write(handshake.encode("ascii"))
+    await writer.drain()
+    resp = await reader.readuntil(b"\r\n\r\n")
+    if b"101 " not in resp.split(b"\r\n", 1)[0]:
+        raise RuntimeError(f"Handshake failed: {resp.decode('utf-8', 'ignore')}")
+
+    log("WebSocket connected to wss://api.agentn.co/v1/agy/llama/ws")
+    lock = asyncio.Lock()
+    loop = asyncio.get_running_loop()
+
+    async def keepalive():
+        while True:
+            await asyncio.sleep(20)
+            async with lock:
+                await ws_send_frame(writer, 0x9, b"ka")
+
+    ka_task = asyncio.create_task(keepalive())
+    try:
+        while True:
+            opcode, data = await ws_recv_frame(reader)
+            if opcode == 0x8:
+                log(f"WS server closed connection (0x8): {data.hex() if data else 'empty'}")
+                break
+            elif opcode == 0x9:
+                async with lock:
+                    await ws_send_frame(writer, 0xA, data)
+            elif opcode == 0x1:
+                msg = json.loads(data.decode("utf-8"))
+                if msg.get("type") == "cancel":
+                    cancel_request(str(msg.get("id") or ""))
+                elif msg.get("type") == "set_ctx":
+                    ctx_val = int(msg.get("ctx") or 32768)
+                    log(f"Received set_ctx={ctx_val}")
+                    schedule_ctx(ctx_val, writer, lock)
+                else:
+                    loop.run_in_executor(None, forward_sync, msg, loop, writer, lock)
+    finally:
+        ka_task.cancel()
+        writer.close()
+
+
+_lock_file = None
+
+
+def acquire_single_instance_lock():
+    global _lock_file
+    _lock_file = open("/tmp/agy-llama-ws.lock", "w")
+    try:
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_file.write(f"{os.getpid()}\n")
+        _lock_file.flush()
+    except (BlockingIOError, IOError):
+        log("Another agy-llama-ws instance is already running. Exiting.")
+        sys.exit(0)
+
+
+async def main():
+    acquire_single_instance_lock()
+    while True:
+        try:
+            await run_once()
+        except Exception as e:
+            log(f"WS disconnected: {e}")
+        await asyncio.sleep(3)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

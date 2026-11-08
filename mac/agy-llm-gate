@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+"""agy-llm-gate: the single door in front of the local model (source: antigravity-master/mac/agy-llm-gate).
+
+  127.0.0.1:8081  ->  llama-server 127.0.0.1:8080 (launchd com.agy.local-llm, -np 1)
+
+Every local-model request passes here (VPS chats through the WebSocket bridge, Mac chats directly), so this is
+where the single-active-chat rule lives (AGY_UNIFIED_PLAN.md 12a #6):
+  * Only the active chat runs on the model. Every other chat is suspended: its KV state is saved to a slot file
+    (llama.cpp /slots save/restore) and it gets no compute.
+  * A chat becomes active when you are in it: its terminal gets focus (extension -> POST /agy/activate), you send
+    it a new message (a request whose last message is fresh user text), or `llm resume <chat>`.
+  * Requests from a non-active chat wait in the queue (SSE keepalive comments while waiting). Never an error.
+  * Requests without a chat key (health probes, self-heal) run as guests: the active chat's slot is saved before
+    and restored after, so they never steal it.
+Chat key: path prefix /c/<key>/... (agy proxy, Claude ANTHROPIC_BASE_URL) or header X-Agent-Chat.
+
+Control API (JSON, localhost only; the VPS reaches it through the bridge):
+  GET  /agy/status                      model, ctx, state, lock, GPU cap, memory, chats
+  POST /agy/load      {model, ctx}      start / switch the server (refused while locked to something else)
+  POST /agy/unload                      stop the server for everyone (chats keep their saved state)
+  POST /agy/lock      {on, by}          pin model+ctx
+  POST /agy/gpu-cap   {mb}              sudo -n sysctl iogpu.wired_limit_mb (needs the sudoers rule)
+  POST /agy/activate  {key}             this chat is the one you are in
+  POST /agy/chats/<key>/suspend|release|forget|resume
+"""
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1.0.0"
+HOST, PORT = "127.0.0.1", int(os.environ.get("GATE_PORT", "8081"))
+UP = os.environ.get("GATE_UPSTREAM", "http://127.0.0.1:8080")
+CFG = os.path.expanduser("~/.config/agy-llm")
+SLOT_ROOT = os.path.expanduser("~/models/slots")
+STATE_FILE = os.path.join(CFG, "gate-state.json")
+LOG = os.path.expanduser("~/logs/llm_gate.log")
+LABEL = "com.agy.local-llm"
+PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
+SLOT_CAP_BYTES = int(float(os.environ.get("SLOT_CAP_GB", "40")) * 1e9)
+GPU_CAPS = [20480, 21504, 22528]
+MODELS = {
+    "lfm25": {"label": "LFM2.5 24B A2B", "ctx_min": 16384, "ctx_max": 131072},
+    "inkling": {"label": "Inkling 2 Mini", "ctx_min": 16384, "ctx_max": 65536},
+}
+GEN_PATHS = ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/completions", "/completion", "/completions")
+KEY_RE = re.compile(r"^/c/([A-Za-z0-9._-]{1,96})(?=/)")
+
+
+class ClientGone(Exception):
+    pass
+
+
+class ChatEnded(Exception):
+    pass
+
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + msg + "\n")
+
+
+def sh(cmd, timeout=30):
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def read_cfg(name, default):
+    try:
+        with open(os.path.join(CFG, name)) as f:
+            return f.read().strip() or default
+    except OSError:
+        return default
+
+
+def write_cfg(name, value):
+    os.makedirs(CFG, exist_ok=True)
+    with open(os.path.join(CFG, name), "w") as f:
+        f.write(str(value) + "\n")
+
+
+def cur_model():
+    m = read_cfg("model", "lfm25")
+    return m if m in MODELS else "lfm25"
+
+
+def cur_ctx():
+    try:
+        c = int(read_cfg("ctx", "32768"))
+    except ValueError:
+        c = 32768
+    spec = MODELS[cur_model()]
+    return max(spec["ctx_min"], min(spec["ctx_max"], c))
+
+
+def slot_dir():
+    # KV state is only valid for the same model and context size; serve-local-llm uses the same path
+    return os.path.join(SLOT_ROOT, f"{cur_model()}-{cur_ctx()}")
+
+
+def safe_name(key):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", key)[:120] + ".bin"
+
+
+def up_json(method, path, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(UP + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def server_health():
+    try:
+        with urllib.request.urlopen(UP + "/health", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def launchd_state():
+    code, out, _ = sh(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], timeout=5)
+    if code != 0:
+        return "not-loaded", None
+    m = re.search(r"\bstate = (\w+)", out)
+    p = re.search(r"\bpid = (\d+)", out)
+    return (m.group(1) if m else "unknown"), (int(p.group(1)) if p else None)
+
+
+def request_kind(body):
+    """'typed' = the last message is fresh user text (you sent it); 'continue' = tool results (the agent goes on)."""
+    msgs = body.get("messages") if isinstance(body, dict) else None
+    if not msgs:
+        return "typed"
+    # Claude Code appends system/environment messages after your text: look at the last non-system message
+    rest = [m for m in msgs if (m or {}).get("role") not in ("system", "developer")]
+    if not rest:
+        return "typed"
+    last = rest[-1] or {}
+    role = last.get("role")
+    if role in ("tool", "function"):
+        return "continue"
+    if role != "user":
+        return "continue"
+    content = last.get("content")
+    if isinstance(content, list):
+        types = {(c or {}).get("type") for c in content if isinstance(c, dict)}
+        if types and types <= {"tool_result"}:
+            return "continue"
+    return "typed"
+
+
+class Gate:
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.chats = {}          # key -> dict
+        self.active = None       # chat key that owns the model
+        self.inflight = None     # key of the request running now (or "guest")
+        self.waiting = []        # keys waiting, FIFO
+        self.lock = {"on": False}
+        self.load_state = None   # "loading" while a load is in progress
+        self.pending = None      # the chat you last typed in / focused: it wins the next switch
+        self.ended = {}          # key -> time: chats ended/forgotten; their waiting requests are refused
+        self._load_saved()
+
+    # ---------- persistence ----------
+    def _load_saved(self):
+        try:
+            with open(STATE_FILE) as f:
+                d = json.load(f)
+            self.chats = d.get("chats", {})
+            self.lock = d.get("lock", {"on": False})
+            for c in self.chats.values():
+                if c.get("state") in ("active", "queued"):
+                    c["state"] = "suspended" if c.get("slot_bytes") else "idle"
+        except Exception:
+            pass
+
+    def save(self):
+        os.makedirs(CFG, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"chats": self.chats, "lock": self.lock}, f)
+        os.replace(tmp, STATE_FILE)
+
+    # ---------- slot helpers (call with self.cv held and no request in flight) ----------
+    def _slot_path(self, key):
+        return os.path.join(slot_dir(), safe_name(key))
+
+    def _save_slot(self, key):
+        if not key or not server_health():
+            return False
+        os.makedirs(slot_dir(), exist_ok=True)
+        try:
+            t = time.time()
+            r = up_json("POST", "/slots/0?action=save", {"filename": safe_name(key)}, timeout=120)
+            c = self.chats.get(key)
+            if c is not None:
+                c["slot_bytes"] = int(r.get("n_written") or 0)
+                c["slot_tokens"] = int(r.get("n_saved") or 0)
+                c["slot_model"] = f"{cur_model()}-{cur_ctx()}"
+            log(f"saved slot {key} tokens={r.get('n_saved')} bytes={r.get('n_written')} in {time.time() - t:.2f}s")
+            self._prune()
+            return True
+        except Exception as e:
+            log(f"slot save failed for {key}: {e}")
+            return False
+
+    def _restore_slot(self, key):
+        path = self._slot_path(key)
+        if not os.path.exists(path):
+            return False
+        try:
+            t = time.time()
+            r = up_json("POST", "/slots/0?action=restore", {"filename": safe_name(key)}, timeout=120)
+            os.utime(path)
+            log(f"restored slot {key} tokens={r.get('n_restored')} in {time.time() - t:.2f}s")
+            return True
+        except Exception as e:
+            log(f"slot restore failed for {key}: {e}")
+            return False
+
+    def _erase_slot(self):
+        try:
+            up_json("POST", "/slots/0?action=erase", {}, timeout=30)
+        except Exception:
+            pass
+
+    def _prune(self):
+        files = []
+        for root, _, names in os.walk(SLOT_ROOT):
+            for n in names:
+                p = os.path.join(root, n)
+                try:
+                    st = os.stat(p)
+                    files.append((st.st_mtime, st.st_size, p))
+                except OSError:
+                    pass
+        total = sum(f[1] for f in files)
+        for mtime, size, p in sorted(files):
+            if total <= SLOT_CAP_BYTES:
+                break
+            os.unlink(p)
+            total -= size
+            log(f"pruned slot file {p} ({size} bytes)")
+
+    def _switch_to(self, key):
+        """Make `key` the model owner: suspend the current owner (save its slot), restore key's slot."""
+        if self.active == key:
+            return
+        prev = self.active
+        if prev and prev in self.chats:
+            self._save_slot(prev)
+            self.chats[prev]["state"] = "suspended"
+        c = self._chat(key)
+        if not self._restore_slot(key):
+            self._erase_slot()
+        self.active = key
+        c["state"] = "active"
+        log(f"active: {prev} -> {key}")
+        self.save()
+
+    def _chat(self, key):
+        """The chat's row; recreated if it was forgotten while one of its requests still waited."""
+        return self.chats.setdefault(key, {"key": key, "state": "idle", "slot_bytes": 0, "slot_tokens": 0, "requests": 0})
+
+    def _touch(self, key, device, cli, kind):
+        c = self._chat(key)
+        c["device"] = device or c.get("device") or "Mac"
+        c["cli"] = cli or c.get("cli") or ("claude" if key.startswith("claude") else "agy" if key.startswith("agy") else "other")
+        c["last_use"] = int(time.time())
+        c["last_kind"] = kind
+        return c
+
+    # ---------- the rule ----------
+    def acquire(self, key, device, cli, kind, on_wait=None):
+        """Block until `key` may use the model; returns when it owns it (inflight = key).
+        on_wait() is called every few seconds while queued; it raises ClientGone if the client went away."""
+        with self.cv:
+            if key is None:  # guest: never changes the owner; the owner's slot is saved and restored around it
+                self.waiting.append("guest")
+                try:
+                    while self.inflight is not None or self.load_state:
+                        self.cv.wait(5)
+                        if on_wait:
+                            on_wait()
+                finally:
+                    self.waiting.remove("guest")
+                self.inflight = "guest"
+                if self.active:
+                    self._save_slot(self.active)
+                return
+            t_req = time.time()  # only requests that began before an End are refused (a reopened chat reuses its key)
+            c = self._touch(key, device, cli, kind)
+            log(f"request {key} kind={kind} last={getattr(self, '_last_shape', '?')} active={self.active} inflight={self.inflight} pending={self.pending}")
+            if kind == "typed" or c.get("requests", 0) == 0:
+                # the chat you just typed in wins the next switch; a chat's first request counts as typed
+                # (agy sends one on its own at startup: opening a chat is you starting it)
+                self.pending = key
+            self.waiting.append(key)
+            waited = False
+            try:
+                while True:
+                    if self.inflight is None and not self.load_state:
+                        if self.pending is not None:
+                            runnable = self.pending == key
+                        else:
+                            runnable = self.active == key or (self.active is None and c["state"] != "suspended")
+                        if runnable:
+                            break
+                    if self.active != key:
+                        c["state"] = "queued"
+                    waited = True
+                    self.cv.wait(5)
+                    if self.ended.get(key, 0) > t_req:
+                        raise ChatEnded()
+                    if on_wait:
+                        on_wait()
+            except Exception:
+                if c.get("state") == "queued":
+                    c["state"] = "suspended" if c.get("slot_bytes") else "idle"
+                raise
+            finally:
+                self.waiting.remove(key)
+                self.cv.notify_all()
+            if self.pending == key:
+                self.pending = None
+            c = self._chat(key)
+            self._switch_to(key)
+            self.inflight = key
+            c["requests"] = c.get("requests", 0) + 1
+            if waited:
+                log(f"{key} ran after waiting in the queue")
+
+    def release(self, key):
+        with self.cv:
+            if key is None and self.active:
+                self._restore_slot(self.active)
+            self.inflight = None
+            # a chat was focused while this request ran: hand it the model now, not on its next request
+            if self.pending and self.pending != self.active and self.pending in self.chats and not self.load_state:
+                target, self.pending = self.pending, None
+                log(f"focused chat {target} takes over after {key}'s request")
+                self._switch_to(target)
+            self.save()
+            self.cv.notify_all()
+
+    # ---------- actions ----------
+    def activate(self, key, register=False, device=None, cli=None):
+        """`key` is the chat you are in. register=True: a local-model chat the gate has not seen yet (just opened)."""
+        with self.cv:
+            log(f"activate {key} known={key in self.chats} register={register} active={self.active} inflight={self.inflight}")
+            if key not in self.chats:
+                if not register:
+                    return {"ok": True, "known": False}
+                self._touch(key, device, cli, "focus")
+            self.pending = key
+            # switch right away when nothing runs; otherwise the switch happens after the running request
+            if self.inflight is None and not self.load_state and self.active != key:
+                self.pending = None
+                self._switch_to(key)
+            self.cv.notify_all()
+            return {"ok": True, "known": True, "active": self.active}
+
+    def _wait_idle(self, key, timeout=600):
+        end = time.time() + timeout
+        while self.inflight == key and time.time() < end:
+            self.cv.wait(2)
+
+    def suspend(self, key):
+        with self.cv:
+            c = self.chats.get(key)
+            if not c:
+                return {"ok": False, "error": f"unknown chat {key}"}
+            self._wait_idle(key)
+            if self.active == key:
+                self._save_slot(key)
+                self.active = None
+            c["state"] = "suspended"
+            if self.pending == key:
+                self.pending = None
+            self.save()
+            self.cv.notify_all()
+            return {"ok": True, "state": "suspended", "slot_bytes": c.get("slot_bytes", 0)}
+
+    def release_state(self, key, forget=False):
+        with self.cv:
+            c = self.chats.get(key)
+            if not c:
+                return {"ok": True, "state": "gone"}
+            self._wait_idle(key)
+            freed = 0
+            for root, _, names in os.walk(SLOT_ROOT):
+                n = safe_name(key)
+                if n in names:
+                    p = os.path.join(root, n)
+                    freed += os.path.getsize(p)
+                    os.unlink(p)
+            if self.active == key:
+                self._erase_slot()
+                self.active = None
+            if self.pending == key:
+                self.pending = None
+            if forget:
+                self.chats.pop(key, None)
+                self.ended[key] = time.time()
+                self.ended = {k: t for k, t in self.ended.items() if time.time() - t < 600}
+            else:
+                c.update(state="idle", slot_bytes=0, slot_tokens=0)
+            self.save()
+            self.cv.notify_all()
+            return {"ok": True, "state": "gone" if forget else "idle", "freed_bytes": freed}
+
+    def resume(self, key):
+        return self.activate(key)
+
+    def set_lock(self, on, by):
+        with self.cv:
+            if on:
+                self.lock = {"on": True, "by": by or "user", "model": cur_model(), "ctx": cur_ctx(), "since": int(time.time())}
+            else:
+                self.lock = {"on": False}
+            self.save()
+            return {"ok": True, "lock": self.lock}
+
+    def load(self, model, ctx):
+        try:
+            return self._load(model, ctx)
+        finally:
+            with self.cv:
+                self.load_state = None
+                self.cv.notify_all()
+
+    def _load(self, model, ctx):
+        model = model or cur_model()
+        if model not in MODELS:
+            return {"ok": False, "error": f"unknown model {model}"}
+        spec = MODELS[model]
+        ctx = int(ctx or cur_ctx())
+        ctx = max(spec["ctx_min"], min(spec["ctx_max"], ctx))
+        with self.cv:
+            if self.lock.get("on") and (self.lock.get("model") != model or int(self.lock.get("ctx") or 0) != ctx):
+                return {"ok": False, "error": f"locked to {self.lock.get('model')} {self.lock.get('ctx')} by {self.lock.get('by')}", "locked": True}
+            st, _ = launchd_state()
+            same = model == cur_model() and ctx == cur_ctx()
+            if same and st == "running":
+                for _ in range(300):  # already serving or still starting with these settings: just wait
+                    if server_health():
+                        return {"ok": True, "changed": False, "model": model, "ctx": ctx}
+                    self.cv.wait(1)
+                return {"ok": False, "error": "server is running but not healthy; see ~/logs/local_llm.err.log"}
+            # finish the running request, keep the active chat's state, then restart
+            self.load_state = "loading"
+            while self.inflight is not None:
+                self.cv.wait(2)
+            if self.active and not same:
+                self._save_slot(self.active)
+                self._chat(self.active)["state"] = "suspended"
+                self.active = None
+        t0 = time.time()
+        try:
+            write_cfg("model", model)
+            write_cfg("ctx", ctx)
+            os.makedirs(os.path.join(SLOT_ROOT, f"{model}-{ctx}"), exist_ok=True)
+            if st == "not-loaded":
+                sh(["launchctl", "bootstrap", f"gui/{os.getuid()}", PLIST])
+            else:
+                sh(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"])
+            ok = False
+            for _ in range(300):
+                if server_health():
+                    ok = True
+                    break
+                time.sleep(1)
+            log(f"load model={model} ctx={ctx} ok={ok} in {time.time() - t0:.1f}s")
+            return {"ok": ok, "changed": True, "model": model, "ctx": ctx, "seconds": round(time.time() - t0, 1),
+                    **({} if ok else {"error": "server did not become ready; see ~/logs/local_llm.err.log"})}
+        finally:
+            with self.cv:
+                self.load_state = None
+                self.cv.notify_all()
+
+    def unload(self):
+        try:
+            return self._unload()
+        finally:
+            with self.cv:
+                self.load_state = None
+                self.save()
+                self.cv.notify_all()
+
+    def _unload(self):
+        with self.cv:
+            self.load_state = "unloading"
+            while self.inflight is not None:
+                self.cv.wait(2)
+            if self.active:
+                self._save_slot(self.active)
+                self._chat(self.active)["state"] = "suspended"
+                self.active = None
+        try:
+            code, _, err = sh(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], timeout=30)
+            st = "running"
+            for _ in range(40):  # launchd needs a moment to drop the job after bootout
+                st, _ = launchd_state()
+                if st == "not-loaded" and not server_health():
+                    break
+                time.sleep(0.5)
+            log(f"unload -> launchd {st}")
+            return {"ok": st == "not-loaded", "launchd": st, **({"error": err} if code and st != "not-loaded" else {})}
+        finally:
+            with self.cv:
+                self.load_state = None
+                self.save()
+                self.cv.notify_all()
+
+    # ---------- status ----------
+    def status(self):
+        st, pid = launchd_state()
+        healthy = server_health() if st == "running" else False
+        n_ctx = None
+        if healthy:
+            try:
+                props = up_json("GET", "/props", timeout=3)
+                n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+            except Exception:
+                pass
+        with self.cv:
+            if self.load_state:
+                state = self.load_state
+            elif st == "not-loaded":
+                state = "unloaded"
+            elif not healthy:
+                state = "loading"
+            elif self.inflight:
+                state = "busy"
+            else:
+                state = "ready"
+            chats = []
+            sd = slot_dir()
+            for k, c in self.chats.items():
+                row = dict(c)
+                p = os.path.join(sd, safe_name(k))
+                row["slot_bytes"] = os.path.getsize(p) if os.path.exists(p) else 0
+                if k == self.active:
+                    row["state"] = "active"
+                if k == self.inflight:
+                    row["running"] = True
+                chats.append(row)
+            chats.sort(key=lambda r: (r["state"] != "active", -(r.get("last_use") or 0)))
+            return {
+                "ok": True, "gate": VERSION, "state": state, "launchd": st, "pid": pid,
+                "model": cur_model(), "model_label": MODELS[cur_model()]["label"], "ctx": cur_ctx(), "n_ctx": n_ctx,
+                "models": MODELS, "lock": self.lock, "active": self.active,
+                "inflight": self.inflight, "queue": list(self.waiting),
+                "gpu": gpu_info(), "mem": mem_info(), "slots": {"dir": sd, "cap_bytes": SLOT_CAP_BYTES, "used_bytes": dir_size(SLOT_ROOT)},
+                "chats": chats,
+            }
+
+
+def dir_size(d):
+    total = 0
+    for root, _, names in os.walk(d):
+        for n in names:
+            try:
+                total += os.path.getsize(os.path.join(root, n))
+            except OSError:
+                pass
+    return total
+
+
+def gpu_info():
+    _, out, _ = sh(["sysctl", "-n", "iogpu.wired_limit_mb"], timeout=5)
+    code, _, _ = sh(["sudo", "-n", "-l", "/usr/sbin/sysctl", "iogpu.wired_limit_mb=21504"], timeout=5)
+    try:
+        cur = int(out)
+    except ValueError:
+        cur = None
+    return {"wired_limit_mb": cur, "allowed_mb": GPU_CAPS, "sudo_ok": code == 0}
+
+
+def mem_info():
+    _, total, _ = sh(["sysctl", "-n", "hw.memsize"], timeout=5)
+    _, swap, _ = sh(["sysctl", "-n", "vm.swapusage"], timeout=5)
+    _, vm, _ = sh(["vm_stat"], timeout=5)
+    page = 16384
+    m = re.search(r"page size of (\d+)", vm)
+    if m:
+        page = int(m.group(1))
+
+    def pages(name):
+        mm = re.search(name + r":\s+(\d+)", vm)
+        return int(mm.group(1)) * page if mm else 0
+
+    sw = dict(re.findall(r"(total|used|free) = ([\d.]+)M", swap))
+    return {
+        "total_bytes": int(total or 0),
+        "wired_bytes": pages("Pages wired down"),
+        "active_bytes": pages("Pages active"),
+        "compressed_bytes": pages("Pages occupied by compressor"),
+        "free_bytes": pages("Pages free"),
+        "swap_used_mb": float(sw.get("used", 0)), "swap_total_mb": float(sw.get("total", 0)),
+    }
+
+
+def gpu_cap(mb):
+    mb = int(mb or 0)
+    if mb not in GPU_CAPS:
+        return {"ok": False, "error": f"allowed values: {GPU_CAPS}"}
+    code, out, err = sh(["sudo", "-n", "/usr/sbin/sysctl", f"iogpu.wired_limit_mb={mb}"], timeout=10)
+    now = gpu_info()
+    ok = code == 0 and now["wired_limit_mb"] == mb
+    return {"ok": ok, "gpu": now, **({} if ok else {"error": err or out or "sudo rule missing (see the model card)"})}
+
+
+GATE = Gate()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/agy/status":
+            return self._json(200, GATE.status())
+        self._proxy(b"")
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        raw = self._body()
+        if path.startswith("/agy/"):
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                body = {}
+            m = re.match(r"^/agy/chats/([A-Za-z0-9._-]+)/(suspend|release|forget|resume|end)$", path)
+            if path == "/agy/load":
+                return self._json(200, GATE.load(body.get("model"), body.get("ctx")))
+            if path == "/agy/unload":
+                return self._json(200, GATE.unload())
+            if path == "/agy/lock":
+                return self._json(200, GATE.set_lock(bool(body.get("on")), body.get("by")))
+            if path == "/agy/gpu-cap":
+                return self._json(200, gpu_cap(body.get("mb")))
+            if path == "/agy/activate":
+                return self._json(200, GATE.activate(str(body.get("key") or ""), bool(body.get("register")),
+                                                     body.get("device"), body.get("cli")))
+            if m:
+                key, act = m.group(1), m.group(2)
+                if act == "suspend":
+                    return self._json(200, GATE.suspend(key))
+                if act == "release":
+                    return self._json(200, GATE.release_state(key))
+                if act == "forget":
+                    return self._json(200, GATE.release_state(key, forget=True))
+                if act == "end":  # a chat running on this Mac: stop its CLI, then drop its state
+                    helper = os.path.expanduser("~/.local/bin/agy-chat")
+                    code, out, err = sh([helper, "end", key], timeout=20) if os.path.exists(helper) else (1, "", "agy-chat not installed")
+                    res = GATE.release_state(key, forget=True)
+                    return self._json(200, {"ok": code == 0, "end": out or err, **res})
+                return self._json(200, GATE.resume(key))
+            return self._json(404, {"error": "unknown control path"})
+        self._proxy(raw)
+
+    def _proxy(self, raw):
+        path = self.path
+        key = None
+        m = KEY_RE.match(path)
+        if m:
+            key, path = m.group(1), path[m.end():]
+        key = key or self.headers.get("X-Agent-Chat") or None
+        device = self.headers.get("X-Agent-Device") or "Mac"
+        cli = self.headers.get("X-Agent-Cli") or None
+        is_gen = self.command == "POST" and path.split("?")[0] in GEN_PATHS
+        body = {}
+        if is_gen:
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                body = {}
+        stream = bool(body.get("stream")) if is_gen else False
+        anthropic = path.split("?")[0] == "/v1/messages"
+        early = {"sent": False}
+
+        def on_wait():
+            # the client went away while queued (CLI ended, chat closed): stop waiting
+            try:
+                r, _, _ = select.select([self.connection], [], [], 0)
+                if r and not self.connection.recv(1, socket.MSG_PEEK):
+                    raise ClientGone()
+            except ClientGone:
+                raise
+            except Exception:
+                pass
+            # queued: open the SSE stream early and keep it alive so no client times out
+            if not stream:
+                return
+            try:
+                if not early["sent"]:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    early["sent"] = True
+                self.wfile.write(b": queued - another chat holds the local model\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
+        if is_gen:
+            msgs = body.get("messages") or []
+            last = msgs[-1] if msgs else {}
+            ct = last.get("content")
+            GATE._last_shape = f"n={len(msgs)} role={last.get('role')} content={type(ct).__name__}:{str(ct)[:50]!r}"
+            try:
+                GATE.acquire(key, device, cli, request_kind(body), on_wait=on_wait)
+            except ClientGone:
+                log(f"{key}: client left while queued")
+                return
+            except ChatEnded:
+                log(f"{key}: request refused, the chat was ended")
+                msg = "this chat was ended (End chat); start a new one"
+                if early["sent"]:
+                    self._sse_error(anthropic, 410, msg)
+                else:
+                    self._json(410, {"error": {"code": 410, "message": msg, "type": "chat_ended"}})
+                return
+        resp = None
+        try:
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in ("host", "content-length", "connection", "x-agent-chat", "x-agent-device", "x-agent-cli", "accept-encoding")}
+            req = urllib.request.Request(UP + path, data=raw if self.command == "POST" else None, method=self.command, headers=headers)
+            try:
+                resp = urllib.request.urlopen(req, timeout=1800)
+                status, rh = resp.status, resp.getheaders()
+            except urllib.error.HTTPError as e:
+                resp, status, rh = e, e.code, e.headers.items()
+            except Exception as e:
+                msg = f"local model server not reachable ({e}). Load it from the model card or run: llm load"
+                if early["sent"]:
+                    self._sse_error(anthropic, 503, msg)
+                else:
+                    self._json(503, {"error": {"code": 503, "message": msg, "type": "unavailable"}})
+                return
+            if early["sent"]:
+                if status != 200:
+                    self._sse_error(anthropic, status, (resp.read() or b"").decode("utf-8", "ignore")[:400])
+                    return
+            else:
+                self.send_response(status)
+                for k, v in rh:
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = resp.readline() if stream else resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                if stream:
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            log(f"{key}: client went away during the answer; stopping generation")
+        finally:
+            try:
+                resp.close()  # llama-server stops generating when its connection closes
+            except Exception:
+                pass
+            if is_gen:
+                GATE.release(key)
+
+    def _sse_error(self, anthropic, code, msg):
+        if anthropic:
+            evt = {"type": "error", "error": {"type": "api_error", "message": msg}}
+            data = f"event: error\ndata: {json.dumps(evt)}\n\n"
+        else:
+            data = f"data: {json.dumps({'error': {'code': code, 'message': msg}})}\n\n"
+        try:
+            self.wfile.write(data.encode())
+            self.wfile.flush()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    os.makedirs(SLOT_ROOT, exist_ok=True)
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    log(f"gate {VERSION} listening on {HOST}:{PORT} -> {UP}")
+    srv.serve_forever()
