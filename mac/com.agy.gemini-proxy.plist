@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agy.gemini-proxy</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>__HOME__/.local/share/agy/gemini_openai_proxy.py</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PROXY_PORT</key><string>8085</string>
+    <key>LLAMA_URL</key><string>http://127.0.0.1:8081/v1/chat/completions</string>
+    <key>LLAMA_ENDPOINT_FILE</key><string>__HOME__/.config/agy-llm/no-endpoint-file</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>__HOME__/logs/gemini_proxy.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/logs/gemini_proxy.log</string>
+</dict>
+</plist>
