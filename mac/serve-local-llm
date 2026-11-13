@@ -1,0 +1,36 @@
+#!/bin/zsh
+# Runs the local LLM server on 127.0.0.1:8080 (launchd: com.agy.local-llm). Source: antigravity-master/mac/serve-local-llm
+# Clients never talk to it directly: agy-llm-gate (127.0.0.1:8081) sits in front and owns the single slot.
+# Model and context come from ~/.config/agy-llm/{model,ctx} (written by the gate's Load or `local-llm-model`).
+#   lfm25   - LFM2.5-24B-A2B Uncensored Q4_K_M (default). 16k-128k. Stress test 2026-11-27 (21 GiB cap):
+#             64k full -> 36 s first token, exact recall; 128k full -> 102 s first token, near-miss recall, peak 20.2 GiB.
+#   inkling - Inkling 2 Mini Uncensored Q4_K. 16k-64k (128k+ runs out of GPU memory); needs the low-memory flags.
+# Slot files (saved KV state of suspended chats) live in ~/models/slots/<model>-<ctx>/ (only valid for that pair).
+# --cache-ram 2048: llama.cpp's host-RAM prompt cache (default 8 GiB) is capped; it only needs to hold shared prefixes
+# such as agy's ~10k-token system prompt, and RAM is tight next to a 15-16 GB model.
+SERVER="$HOME/llama.cpp/llama-b12800/llama-server"
+CFG="$HOME/.config/agy-llm"
+CHOICE="$(cat "$CFG/model" 2>/dev/null || echo lfm25)"
+CTX="$(cat "$CFG/ctx" 2>/dev/null || echo 32768)"
+[[ "$CTX" =~ '^[0-9]+$' ]] || CTX=32768
+(( CTX < 16384 )) && CTX=16384
+
+case "$CHOICE" in
+  inkling)
+    MODEL="$HOME/models/inkling/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf"
+    (( CTX > 65536 )) && CTX=65536
+    EXTRA=(-b 512 -ub 256 -ctk q8_0 -ctv q8_0)
+    ;;
+  *)
+    CHOICE=lfm25
+    MODEL="$HOME/models/lfm25/LFM2.5-24B-A2B-Uncensored-AD-Q4_K_M.gguf"
+    (( CTX > 131072 )) && CTX=131072
+    EXTRA=()
+    ;;
+esac
+
+SLOTS="$HOME/models/slots/$CHOICE-$CTX"
+mkdir -p "$SLOTS"
+echo "$(date '+%F %T') starting llama-server model=$CHOICE ctx=$CTX slots=$SLOTS"
+exec "$SERVER" -m "$MODEL" --jinja -c "$CTX" -ngl 99 -fa on -np 1 \
+  --host 127.0.0.1 --port 8080 --alias local-llm --slot-save-path "$SLOTS" --cache-ram 2048 "${EXTRA[@]}"
