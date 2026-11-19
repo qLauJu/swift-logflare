@@ -1,0 +1,20 @@
+[Unit]
+Description=agy Gemini->OpenAI proxy for local models (:8085)
+After=network-online.target agentn.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/root
+Environment=PROXY_PORT=8085
+Environment=LLAMA_URL=http://127.0.0.1:5690/v1/agy/llama/proxy/v1/chat/completions
+Environment=LLAMA_ENDPOINT_FILE=/root/.agy_llama_endpoint.json
+ExecStartPre=/bin/mkdir -p /root/logs
+ExecStart=/usr/bin/python3 -u /opt/sites/extensions/antigravity-master/gemini_openai_proxy.py
+Restart=always
+RestartSec=2
+StandardOutput=append:/root/logs/gemini_proxy.log
+StandardError=append:/root/logs/gemini_proxy.log
+
+[Install]
+WantedBy=multi-user.target
