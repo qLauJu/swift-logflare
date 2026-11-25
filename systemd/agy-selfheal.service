@@ -1,0 +1,7 @@
+[Unit]
+Description=agy self-heal (API, proxy, Mac bridge/gate, chat sessions)
+After=agentn.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/sites/extensions/antigravity-master/skills/agy/selfheal.py --heal --quiet
